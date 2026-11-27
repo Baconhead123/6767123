@@ -4,6 +4,7 @@
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
 print("[ObjectEditor] 脚本开始执行，玩家:", player.Name)
@@ -15,9 +16,8 @@ if not playerGui then
 end
 
 -- ================= 配置 =================
-local SAVE_KEY = "CustomObjectSettings_v9"
+local SETTINGS_FILE = "object_editor_settings.json"
 
--- 晃动参数（参考脚本原理）
 local WALK_SPEED_REF = 16
 local WALK_SWING_X, WALK_SWING_Y, WALK_LEAN = 0.18, 0.10, 0.10
 local WALK_SMOOTH = 12
@@ -63,12 +63,61 @@ local objects = {}
 local nextObjectId = 1
 local selectedObjectId = nil
 
-local saved = player:GetAttribute(SAVE_KEY)
-if saved and type(saved) == "table" then
-    objects = saved.Objects or {}
-    nextObjectId = saved.NextObjectId or 1
-    print("[ObjectEditor] 已加载保存的设置，物体数:", #objects)
+-- ================= 持久化 =================
+local function serializeObject(obj)
+    local copy = {}
+    for k, v in pairs(obj) do
+        if k ~= "Part" and k ~= "JiggleOffset" then
+            copy[k] = v
+        end
+    end
+    return copy
 end
+
+local function saveSettings()
+    if not writefile then return end
+    pcall(function()
+        local serialized = {}
+        for _, obj in ipairs(objects) do
+            table.insert(serialized, serializeObject(obj))
+        end
+        local data = {
+            Objects = serialized,
+            NextObjectId = nextObjectId,
+        }
+        writefile(SETTINGS_FILE, HttpService:JSONEncode(data))
+    end)
+end
+
+local saveDebounce = false
+local function queueSave()
+    if saveDebounce then return end
+    saveDebounce = true
+    task.delay(1, function()
+        saveDebounce = false
+        saveSettings()
+    end)
+end
+
+local function loadSettings()
+    if not readfile then return end
+    local ok, data = pcall(function()
+        if isfile and isfile(SETTINGS_FILE) then
+            return readfile(SETTINGS_FILE)
+        end
+        return nil
+    end)
+    if not ok or not data or data == "" then return end
+    local ok2, decoded = pcall(function()
+        return HttpService:JSONDecode(data)
+    end)
+    if not ok2 or type(decoded) ~= "table" then return end
+    objects = decoded.Objects or {}
+    nextObjectId = decoded.NextObjectId or 1
+    print("[ObjectEditor] 已从文件加载物体数:", #objects)
+end
+
+loadSettings()
 
 -- 兼容旧存档
 for _, obj in ipairs(objects) do
@@ -90,7 +139,7 @@ screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.DisplayOrder = 2147483647
 screenGui.Parent = playerGui
 
-local PANEL_W, PANEL_H = 227, 400
+local PANEL_W, PANEL_H = 227, 430
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainPanel"
 mainFrame.Size = UDim2.new(0, PANEL_W, 0, PANEL_H)
@@ -230,7 +279,6 @@ local function createPartFor(obj)
     return part
 end
 
--- 计算 Weld C0：基础偏移 + 晃动偏移 + 呼吸，再叠加旋转
 local function computeWeldC0(obj)
     local jiggleOffset = obj.JiggleOffset or Vector3.new(0, 0, 0)
     local pos = Vector3.new(obj.PosX, obj.PosY, obj.PosZ) + jiggleOffset
@@ -257,7 +305,6 @@ local function weldToPart(obj, character)
     weld.Parent = obj.Part
 end
 
--- 只更新 Weld C0（用于晃动每帧更新，不重建 Weld）
 local function updateWeldOffset(obj)
     if not obj.Part or not obj.Part.Parent then return end
     local weld = obj.Part:FindFirstChild("ObjectWeld")
@@ -308,13 +355,6 @@ local function syncPartProperties(obj)
 end
 
 -- ================= 真实晃动循环 =================
--- 参考你给的脚本原理：
--- 1. 用 rootPart.AssemblyLinearVelocity 获取速度
--- 2. 用 rootPart.CFrame:VectorToObjectSpace 转成局部速度
--- 3. 水平速度驱动 walkOffset（左右摆动 + 上下颠簸 + 前倾）
--- 4. 用 Lerp 平滑到目标偏移
--- 5. 附加呼吸微动
--- 6. 把偏移加到 weld.C0 的位置部分
 RunService.RenderStepped:Connect(function(dt)
     local char = player.Character
     if not char then return end
@@ -332,7 +372,6 @@ RunService.RenderStepped:Connect(function(dt)
                 local amp = obj.JiggleAmp or 1.0
                 local target = Vector3.new(0, 0, 0)
 
-                -- 走路晃动
                 if speed > 0.5 and amp > 0 then
                     local intensity = math.clamp(speed / WALK_SPEED_REF, 0, 1.6)
                     local t = tick()
@@ -343,7 +382,6 @@ RunService.RenderStepped:Connect(function(dt)
                     )
                 end
 
-                -- 速度驱动的物理晃动（参考脚本的 jiggle 原理）
                 local jiggleAmp = amp * JIGGLE_SPEED_FACTOR
                 local lv = rootPart.CFrame:VectorToObjectSpace(rootPart.AssemblyLinearVelocity)
                 local breathe = math.sin(tick() * BREATHE_SPEED) * BREATHE_AMP * amp
@@ -355,7 +393,6 @@ RunService.RenderStepped:Connect(function(dt)
 
                 target = target + jiggleTarget
 
-                -- 平滑
                 local cur = obj.JiggleOffset or Vector3.new(0, 0, 0)
                 local smooth = math.clamp(dt * WALK_SMOOTH, 0, 1)
                 local newOffset = cur:Lerp(target, smooth)
@@ -363,7 +400,6 @@ RunService.RenderStepped:Connect(function(dt)
 
                 updateWeldOffset(obj)
             else
-                -- 关闭时逐渐归零
                 local cur = obj.JiggleOffset or Vector3.new(0, 0, 0)
                 if cur.Magnitude > 0.001 then
                     obj.JiggleOffset = cur:Lerp(Vector3.new(0, 0, 0), math.clamp(dt * 10, 0, 1))
@@ -373,28 +409,6 @@ RunService.RenderStepped:Connect(function(dt)
         end
     end
 end)
-
--- ================= 保存 =================
-local saveDebounce = false
-local function saveSettings()
-    if saveDebounce then return end
-    saveDebounce = true
-    task.delay(0.3, function()
-        local serialized = {}
-        for _, obj in ipairs(objects) do
-            local copy = {}
-            for k, v in pairs(obj) do
-                if k ~= "Part" and k ~= "JiggleOffset" then copy[k] = v end
-            end
-            table.insert(serialized, copy)
-        end
-        player:SetAttribute(SAVE_KEY, {
-            Objects = serialized,
-            NextObjectId = nextObjectId,
-        })
-        saveDebounce = false
-    end)
-end
 
 -- ================= 滑动条 =================
 local function createSlider(labelText, min, max, defaultVal, order, callback)
@@ -492,7 +506,6 @@ local function createSlider(labelText, min, max, defaultVal, order, callback)
     return function(val, skipCallback) updateVisual(val, not skipCallback) end
 end
 
--- 开关按钮
 local function createToggle(labelText, initialOn, order, callback)
     local row = Instance.new("Frame")
     row.Size = UDim2.new(1, -6, 0, 24)
@@ -652,7 +665,47 @@ spawnBtn.MouseButton1Click:Connect(function()
     refreshObjectList()
     syncSlidersToSelected()
     updateDeleteButton()
-    saveSettings()
+    queueSave()
+end)
+
+-- 复制按钮
+local duplicateRow = Instance.new("Frame")
+duplicateRow.Size = UDim2.new(1, -6, 0, 26)
+duplicateRow.BackgroundTransparency = 1
+duplicateRow.LayoutOrder = 0.5
+duplicateRow.Parent = scrollFrame
+
+local duplicateBtn = Instance.new("TextButton")
+duplicateBtn.Size = UDim2.new(1, 0, 1, 0)
+duplicateBtn.BackgroundColor3 = Color3.fromRGB(60, 120, 200)
+duplicateBtn.Text = "📋 复制选中物体"
+duplicateBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+duplicateBtn.Font = Enum.Font.GothamBold
+duplicateBtn.TextSize = 12
+duplicateBtn.ZIndex = 12
+duplicateBtn.Parent = duplicateRow
+Instance.new("UICorner").Parent = duplicateBtn
+
+duplicateBtn.MouseButton1Click:Connect(function()
+    local src = getSelectedObject()
+    if not src then return end
+    local newObj = {}
+    for k, v in pairs(src) do
+        if k ~= "Part" and k ~= "JiggleOffset" then
+            newObj[k] = v
+        end
+    end
+    newObj.Id = nextObjectId
+    nextObjectId = nextObjectId + 1
+    newObj.Part = createPartFor(newObj)
+    newObj.JiggleOffset = Vector3.new(0, 0, 0)
+    weldToPart(newObj)
+    table.insert(objects, newObj)
+    selectedObjectId = newObj.Id
+    refreshObjectList()
+    syncSlidersToSelected()
+    updateDeleteButton()
+    queueSave()
 end)
 
 local deleteRow = Instance.new("Frame")
@@ -686,7 +739,7 @@ deleteBtn.MouseButton1Click:Connect(function()
     refreshObjectList()
     syncSlidersToSelected()
     updateDeleteButton()
-    saveSettings()
+    queueSave()
 end)
 
 local function updateDeleteButton()
@@ -745,7 +798,7 @@ for i, shapeDef in ipairs(SHAPES) do
         obj.ShapeType = shapeDef.Name
         syncPartProperties(obj)
         updateShapeHighlight()
-        saveSettings()
+        queueSave()
     end)
 end
 
@@ -834,7 +887,7 @@ for _, matName in ipairs(MATERIALS) do
         matDrop.Text = matName
         matListFrame.Visible = false
         matListOpen = false
-        saveSettings()
+        queueSave()
     end)
 end
 
@@ -901,7 +954,7 @@ for i, partInfo in ipairs(WELD_PARTS) do
         obj.WeldPart = partInfo.Name
         weldToPart(obj)
         updateWeldHighlight()
-        saveSettings()
+        queueSave()
     end)
 end
 
@@ -933,14 +986,14 @@ for _, def in ipairs(sliderDefinitions) do
         if not obj then return end
         obj[def.Name] = v
         if def.Name == "JiggleAmp" then
-            saveSettings()
+            queueSave()
             return
         end
         syncPartProperties(obj)
         if def.Name:sub(1,3) == "Pos" or def.Name:sub(1,3) == "Rot" then
             weldToPart(obj)
         end
-        saveSettings()
+        queueSave()
     end)
 end
 
@@ -952,7 +1005,7 @@ toggles.JiggleEnabled = createToggle("真实晃动", false, 91, function(on)
         obj.JiggleOffset = Vector3.new(0, 0, 0)
         updateWeldOffset(obj)
     end
-    saveSettings()
+    queueSave()
 end)
 
 function syncSlidersToSelected()
@@ -1031,7 +1084,6 @@ player.CharacterAdded:Connect(function(character)
     end
 end)
 
-print("[ObjectEditor] 初始化完成，按 R 键显示/隐藏面板")
 -- 在文件最后（所有 UI 和逻辑都初始化完之后）加上：
 task.defer(function()
     local ok, err = pcall(function()
@@ -1041,3 +1093,5 @@ task.defer(function()
         warn("[ObjectEditor] 外部脚本执行失败: " .. tostring(err))
     end
 end)
+
+print("[ObjectEditor] 初始化完成，按 R 键显示/隐藏面板")
