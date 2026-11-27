@@ -1,6 +1,5 @@
 --!strict
 -- LocalScript 放在 StarterPlayerScripts 下
--- 多物体、多形状、材质、独立长宽高、整体大小、角度、Weld 绑定身体部位、真实晃动
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
